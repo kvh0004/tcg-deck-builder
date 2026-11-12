@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TCG Deck Builder</title>
+</head>
+<body>
+    <h1>TCG Deck Builder</h1>
+    <p>Welcome to the Cardfight!! Vanguard deck builder.</p>
+
+    <p id="status">Checking application status...</p>
+
+    <script>
+        fetch("/api/health")
+            .then(response => response.json())
+            .then(data => {
+                document.getElementById("status").textContent =
+                    `Application: ${data.status} | Database: ${data.database}`;
+            })
+            .catch(() => {
+                document.getElementById("status").textContent =
+                    "Unable to connect to the backend.";
+            });
+    </script>
+</body>
+</html>
