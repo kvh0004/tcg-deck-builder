@@ -3,7 +3,10 @@ from flask import Flask, jsonify, render_template, request
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import or_
 from pathlib import Path
+from datetime import datetime, timezone
 import requests
+from sqlalchemy import inspect, text
+from games import get_game, available_games
 
 
 # ============================================================
@@ -126,11 +129,52 @@ class Card(db.Model):
     game = db.Column(
         db.String(50),
         nullable=False,
-        default="Cardfight!! Vanguard"
+        default="vanguard"
     )
 
     def __repr__(self):
         return f"<Card {self.card_number}: {self.card_name}>"
+
+
+class Deck(db.Model):
+    __tablename__ = "decks"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    game = db.Column(db.String(60), nullable=False, default="vanguard")
+    game_format = db.Column(db.String(60), nullable=False, default="standard")
+    nation = db.Column(db.String(100), nullable=False, default="")
+    created_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc)
+    )
+
+    cards = db.relationship(
+        "DeckCard",
+        back_populates="deck",
+        cascade="all, delete-orphan"
+    )
+
+
+class DeckCard(db.Model):
+    __tablename__ = "deck_cards"
+
+    deck_id = db.Column(
+        db.Integer,
+        db.ForeignKey("decks.id"),
+        primary_key=True
+    )
+    card_id = db.Column(
+        db.Integer,
+        db.ForeignKey("cards.id"),
+        primary_key=True
+    )
+    section = db.Column(db.String(20), primary_key=True, nullable=False, default="main")
+    quantity = db.Column(db.Integer, nullable=False, default=1)
+
+    deck = db.relationship("Deck", back_populates="cards")
+    card = db.relationship("Card")
 
 
 # ============================================================
@@ -144,6 +188,26 @@ def to_int(value):
         return int(value) if value not in (None, "") else None
     except (ValueError, TypeError):
         return None
+
+
+def is_vanguard_generic_card(card):
+    """Return True for cards usable in every Vanguard Nation Fight deck.
+
+    Current official rules allow cards with no nation/clan information and
+    Cray Elemental cards in any nation. This uses the fields supplied by the
+    Bushiroad card API rather than guessing from the card's name.
+    """
+    nation = (card.nation or "").strip().casefold()
+    secondary = (card.nation_secondary or "").strip().casefold()
+    clan = (card.clan or "").strip().casefold()
+
+    cray_elemental = (
+        nation == "cray elemental"
+        or secondary == "cray elemental"
+        or clan == "cray elemental"
+    )
+    has_no_nation_or_clan = not nation and not secondary and not clan
+    return cray_elemental or has_no_nation_or_clan
 
 
 # ============================================================
@@ -267,7 +331,7 @@ def sync_cards_from_bushiroad(search_term):
         card.regulation = record.get("regulation")
         card.picture = record.get("picture")
 
-        card.game = "Cardfight!! Vanguard"
+        card.game = "vanguard"
 
     db.session.commit()
 
@@ -399,7 +463,27 @@ def search_cards():
             )
         )
 
-    cards_query = cards_query.order_by(Card.card_name)
+    # Restrict Vanguard search results to the selected nation plus cards
+    # that are explicitly nationless / Cray Elemental (usable by all nations).
+    nation_filter = request.args.get("nation", "").strip()
+    if nation_filter:
+        generic_filter = or_(
+            Card.clan.ilike("Cray Elemental"),
+            Card.nation.ilike("Cray Elemental"),
+            Card.nation_secondary.ilike("Cray Elemental"),
+            (
+                (Card.nation.is_(None) | (Card.nation == ""))
+                & (Card.nation_secondary.is_(None) | (Card.nation_secondary == ""))
+                & (Card.clan.is_(None) | (Card.clan == ""))
+            )
+        )
+        cards_query = cards_query.filter(or_(
+            Card.nation.ilike(nation_filter),
+            Card.nation_secondary.ilike(nation_filter),
+            generic_filter
+        ))
+
+    cards_query = cards_query.order_by(Card.card_name, Card.card_number)
 
     # Count all matching cards.
     total_count = cards_query.count()
@@ -427,11 +511,16 @@ def search_cards():
             "card_number": card.card_number,
             "card_name": card.card_name,
             "nation": card.nation,
+            "nation_secondary": card.nation_secondary,
+            "is_generic": is_vanguard_generic_card(card),
             "grade": card.grade,
             "power": card.power,
             "shield": card.shield,
             "critical": card.critical,
             "rarity": card.rarity,
+            "skill_icon": card.skill_icon,
+            "trigger_type": card.trigger_type,
+            "card_kind": card.card_kind,
             "skill_text": card.skill_text,
             "picture": card.picture,
             "expansion_name": card.expansion_name
@@ -451,12 +540,294 @@ def search_cards():
 
 
 # ============================================================
+# GAME / FORMAT REGISTRY
+# ============================================================
+
+@app.route("/api/games", methods=["GET"])
+def get_games():
+    return jsonify({"games": available_games()})
+
+
+# ============================================================
+# DECK BUILDER API (GAME-AGNOSTIC STORAGE)
+# ============================================================
+
+def serialize_deck_card(deck_card):
+    card = deck_card.card
+    return {
+        "id": card.id,
+        "card_number": card.card_number,
+        "card_name": card.card_name,
+        "nation": card.nation,
+        "grade": card.grade,
+        "power": card.power,
+        "rarity": card.rarity,
+        "picture": card.picture,
+        "card_kind": card.card_kind,
+        "race": card.race,
+        "trigger_type": card.trigger_type,
+        "skill_icon": card.skill_icon,
+        "skill_text": card.skill_text,
+        "quantity": deck_card.quantity,
+        "section": deck_card.section
+    }
+
+
+def deck_card_count(deck, section=None):
+    return sum(
+        item.quantity for item in deck.cards
+        if section is None or item.section == section
+    )
+
+
+def serialize_deck(deck, include_cards=False):
+    result = {
+        "id": deck.id,
+        "name": deck.name,
+        "game": deck.game,
+        "format": deck.game_format,
+        "nation": deck.nation,
+        "card_count": deck_card_count(deck),
+        "main_count": deck_card_count(deck, "main"),
+        "ride_count": deck_card_count(deck, "ride")
+    }
+    if include_cards:
+        cards = [serialize_deck_card(item) for item in deck.cards]
+        result["cards"] = cards
+        result["main_cards"] = [c for c in cards if c["section"] == "main"]
+        result["ride_cards"] = [c for c in cards if c["section"] == "ride"]
+    return result
+
+
+@app.route("/api/decks", methods=["GET"])
+def get_decks():
+    decks = Deck.query.order_by(Deck.created_at.desc()).all()
+    return jsonify({"decks": [serialize_deck(deck) for deck in decks]})
+
+
+@app.route("/api/decks", methods=["POST"])
+def create_deck():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    game_key = str(data.get("game", "vanguard")).strip().lower()
+    format_key = str(data.get("format", "standard")).strip().lower()
+    nation = str(data.get("nation", "")).strip()
+
+    if not name:
+        return jsonify({"error": "Please enter a deck name."}), 400
+    if len(name) > 100:
+        return jsonify({"error": "Deck names must be 100 characters or fewer."}), 400
+
+    game = get_game(game_key)
+    if game is None:
+        return jsonify({"error": "That game is not registered yet."}), 400
+    if format_key not in game["formats"]:
+        return jsonify({"error": "That format is not supported for this game."}), 400
+    if game_key == "vanguard" and format_key == "standard" and not nation:
+        return jsonify({"error": "Choose a nation for a Vanguard Standard deck."}), 400
+
+    deck = Deck(name=name, game=game_key, game_format=format_key, nation=nation)
+    db.session.add(deck)
+    db.session.commit()
+    return jsonify({"message": "Deck created.", "deck": serialize_deck(deck)}), 201
+
+
+@app.route("/api/decks/<int:deck_id>", methods=["PATCH"])
+def update_deck(deck_id):
+    deck = db.session.get(Deck, deck_id)
+    if deck is None:
+        return jsonify({"error": "Deck not found."}), 404
+    data = request.get_json(silent=True) or {}
+    if "name" in data:
+        name = str(data.get("name", "")).strip()
+        if not name or len(name) > 100:
+            return jsonify({"error": "Deck name must be between 1 and 100 characters."}), 400
+        deck.name = name
+    if "nation" in data:
+        new_nation = str(data.get("nation", "")).strip()
+        if not new_nation:
+            return jsonify({"error": "Please choose a nation."}), 400
+        if new_nation.casefold() != (deck.nation or "").casefold():
+            existing_cards = list(deck.cards)
+            if existing_cards and not data.get("clear_cards", False):
+                return jsonify({
+                    "error": "Changing the nation requires clearing the cards already in this deck.",
+                    "requires_confirmation": True
+                }), 409
+            if existing_cards:
+                for deck_card in existing_cards:
+                    db.session.delete(deck_card)
+            deck.nation = new_nation
+    db.session.commit()
+    return jsonify({"message": "Deck settings updated.", "deck": serialize_deck(deck)})
+
+
+@app.route("/api/decks/<int:deck_id>", methods=["GET"])
+def get_deck(deck_id):
+    deck = db.session.get(Deck, deck_id)
+    if deck is None:
+        return jsonify({"error": "Deck not found."}), 404
+    return jsonify(serialize_deck(deck, include_cards=True))
+
+
+@app.route("/api/decks/<int:deck_id>/cards", methods=["POST"])
+def add_card_to_deck(deck_id):
+    deck = db.session.get(Deck, deck_id)
+    if deck is None:
+        return jsonify({"error": "Deck not found."}), 404
+    data = request.get_json(silent=True) or {}
+    try:
+        card_id = int(data.get("card_id"))
+        quantity = int(data.get("quantity", 1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Card ID and quantity must be integers."}), 400
+    section = str(data.get("section", "main")).lower()
+    if section not in {"main", "ride"}:
+        return jsonify({"error": "Section must be 'main' or 'ride'."}), 400
+    if quantity < 1 or quantity > 99:
+        return jsonify({"error": "Quantity must be between 1 and 99."}), 400
+    card = db.session.get(Card, card_id)
+    if card is None:
+        return jsonify({"error": "Card not found."}), 404
+    if card.game.casefold() not in {deck.game.casefold(), "cardfight!! vanguard" if deck.game == "vanguard" else deck.game.casefold()}:
+        return jsonify({"error": "That card belongs to a different game."}), 400
+
+    if deck.game.casefold() == "vanguard":
+        if not deck.nation:
+            return jsonify({"error": "Choose a deck nation before adding cards."}), 400
+        if not is_vanguard_generic_card(card):
+            allowed_nations = {
+                value.strip().casefold()
+                for value in (card.nation, card.nation_secondary)
+                if value and value.strip()
+            }
+            if deck.nation.strip().casefold() not in allowed_nations:
+                return jsonify({
+                    "error": f"{card.card_name} is not legal in a {deck.nation} nation deck."
+                }), 400
+
+    deck_card = db.session.get(DeckCard, (deck_id, card_id, section))
+    if deck_card is None:
+        deck_card = DeckCard(deck_id=deck_id, card_id=card_id, section=section, quantity=quantity)
+        db.session.add(deck_card)
+    else:
+        if deck_card.quantity + quantity > 99:
+            return jsonify({"error": "A card cannot have more than 99 copies in one section."}), 400
+        deck_card.quantity += quantity
+    db.session.commit()
+    return jsonify({"message": f"Added {card.card_name} to the {section} section.", "card": serialize_deck_card(deck_card)})
+
+
+@app.route("/api/decks/<int:deck_id>/cards/<int:card_id>/<section>", methods=["PATCH"])
+def update_deck_card(deck_id, card_id, section):
+    if section not in {"main", "ride"}:
+        return jsonify({"error": "Invalid deck section."}), 400
+    deck_card = db.session.get(DeckCard, (deck_id, card_id, section))
+    if deck_card is None:
+        return jsonify({"error": "That card is not in this deck section."}), 404
+    data = request.get_json(silent=True) or {}
+    try:
+        quantity = int(data.get("quantity"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Quantity must be an integer."}), 400
+    if quantity < 1 or quantity > 99:
+        return jsonify({"error": "Quantity must be between 1 and 99."}), 400
+    deck_card.quantity = quantity
+    db.session.commit()
+    return jsonify({"message": "Card quantity updated.", "card": serialize_deck_card(deck_card)})
+
+
+@app.route("/api/decks/<int:deck_id>/cards/<int:card_id>/<section>", methods=["DELETE"])
+def remove_deck_card(deck_id, card_id, section):
+    if section not in {"main", "ride"}:
+        return jsonify({"error": "Invalid deck section."}), 400
+    deck_card = db.session.get(DeckCard, (deck_id, card_id, section))
+    if deck_card is None:
+        return jsonify({"error": "That card is not in this deck section."}), 404
+    db.session.delete(deck_card)
+    db.session.commit()
+    return jsonify({"message": "Card removed from deck."})
+
+
+@app.route("/api/decks/<int:deck_id>/validate", methods=["GET"])
+def validate_deck(deck_id):
+    deck = db.session.get(Deck, deck_id)
+    if deck is None:
+        return jsonify({"error": "Deck not found."}), 404
+    game = get_game(deck.game)
+    if game is None:
+        return jsonify({"error": "No rules module is registered for this game."}), 501
+    cards = [
+        {**serialize_deck_card(item), "regulation": item.card.regulation,
+         "game": item.card.game, "card_name": item.card.card_name}
+        for item in deck.cards
+    ]
+    result = game["validators"].get(deck.game_format, lambda *_: {
+        "valid": False, "errors": ["No validator exists for this format."], "warnings": [], "stats": {}
+    })(deck, cards)
+    return jsonify(result)
+
+
+@app.route("/api/decks/<int:deck_id>", methods=["DELETE"])
+def delete_deck(deck_id):
+    deck = db.session.get(Deck, deck_id)
+    if deck is None:
+        return jsonify({"error": "Deck not found."}), 404
+    db.session.delete(deck)
+    db.session.commit()
+    return jsonify({"message": "Deck deleted."})
+
+
+# ============================================================
 # APPLICATION STARTUP
 # ============================================================
 
+def initialize_database():
+    """Create new tables and safely migrate the previous deck-card schema."""
+    inspector = inspect(db.engine)
+    tables = inspector.get_table_names()
+
+    # The previous schema used (deck_id, card_id) as its primary key.
+    # Rename it before create_all so the new table can use section as part
+    # of its composite key and the same card can appear in both sections.
+    legacy_table = False
+    if "deck_cards" in tables:
+        columns = {column["name"] for column in inspector.get_columns("deck_cards")}
+        if "section" not in columns:
+            with db.engine.begin() as connection:
+                connection.execute(text("ALTER TABLE deck_cards RENAME TO deck_cards_legacy"))
+            legacy_table = True
+
+    db.create_all()
+
+    # Add metadata fields to existing decks without deleting user decks.
+    deck_columns = {column["name"] for column in inspect(db.engine).get_columns("decks")}
+    with db.engine.begin() as connection:
+        if "game" not in deck_columns:
+            connection.execute(text("ALTER TABLE decks ADD COLUMN game VARCHAR(60) NOT NULL DEFAULT 'vanguard'"))
+        if "game_format" not in deck_columns:
+            connection.execute(text("ALTER TABLE decks ADD COLUMN game_format VARCHAR(60) NOT NULL DEFAULT 'standard'"))
+        if "nation" not in deck_columns:
+            connection.execute(text("ALTER TABLE decks ADD COLUMN nation VARCHAR(100) NOT NULL DEFAULT ''"))
+        # Normalize the existing card-game label to the registry key.
+        connection.execute(text("UPDATE cards SET game = 'vanguard' WHERE lower(game) LIKE '%vanguard%'"))
+        if legacy_table:
+            connection.execute(text("""
+                INSERT INTO deck_cards (deck_id, card_id, section, quantity)
+                SELECT deck_id, card_id, 'main', quantity FROM deck_cards_legacy
+            """))
+            connection.execute(text("DROP TABLE deck_cards_legacy"))
+        connection.execute(text("""
+            UPDATE decks SET nation = COALESCE((
+                SELECT cards.nation FROM deck_cards
+                JOIN cards ON cards.id = deck_cards.card_id
+                WHERE deck_cards.deck_id = decks.id AND cards.nation IS NOT NULL AND cards.nation != ''
+                LIMIT 1
+            ), '') WHERE nation = ''
+        """))
+
+
 if __name__ == "__main__":
-
     with app.app_context():
-        db.create_all()
-
+        initialize_database()
     app.run(debug=True)

@@ -85,6 +85,83 @@
             color: #555;
         }
 
+        .deck-section {
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 18px;
+            margin: 25px 0;
+        }
+
+        .deck-controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin: 12px 0;
+        }
+
+        .deck-controls input {
+            width: min(320px, 100%);
+            box-sizing: border-box;
+        }
+
+        .deck-card {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 12px;
+            margin: 10px 0;
+        }
+
+        .deck-card img {
+            width: 75px;
+            height: auto;
+            border-radius: 4px;
+        }
+
+        .deck-card-details {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .deck-card-details p { margin: 5px 0; }
+        .deck-subsection { margin-top: 18px; padding-top: 10px; border-top: 1px solid #ddd; }
+        .validation { padding: 12px; margin: 12px 0; border-radius: 6px; background: #f3f3f3; }
+        .validation.valid { border-left: 5px solid #238636; }
+        .validation.invalid { border-left: 5px solid #cf222e; }
+        .validation ul { margin-bottom: 0; }
+        .deck-controls select { padding: 10px; font-size: 15px; }
+
+        .deck-card-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            align-items: center;
+        }
+
+        .deck-card-actions button {
+            padding: 7px 11px;
+        }
+
+        .secondary-text {
+            color: #666;
+            font-size: 0.9em;
+        }
+
+        .add-card-button {
+            margin-top: 10px;
+        }
+
+        @media (max-width: 600px) {
+            .deck-card {
+                align-items: flex-start;
+                flex-wrap: wrap;
+            }
+        }
+
         .pagination {
             display: flex;
             justify-content: center;
@@ -126,6 +203,35 @@
 
     <hr>
 
+    <section class="deck-section">
+        <h2>Deck Builder</h2>
+        <p>Create a deck, choose its game format and nation, then add cards directly to either deck section from search results.
+           Vanguard's ride deck crest is tracked separately from the four ride-deck units.</p>
+
+        <div class="deck-controls">
+            <input type="text" id="newDeckName" maxlength="100" placeholder="Enter a deck name...">
+            <select id="gameSelect" aria-label="Game"></select>
+            <select id="formatSelect" aria-label="Format"></select>
+            <button onclick="createDeck()">Create Deck</button>
+        </div>
+
+        <div class="deck-controls">
+            <label for="deckSelect"><strong>Current deck:</strong></label>
+            <select id="deckSelect" onchange="loadSelectedDeck()"><option value="">Select a deck...</option></select>
+            <button onclick="refreshDecks()">Refresh Decks</button>
+            <button id="deleteDeckButton" onclick="deleteSelectedDeck()" disabled>Delete Deck</button>
+            <label for="nationSelect"><strong>Deck nation:</strong></label>
+            <select id="nationSelect" aria-label="Deck nation" onchange="updateDeckNation()"><option value="">Choose nation...</option></select>
+        </div>
+
+        <p id="deckStatus" role="status">Create a deck to get started.</p>
+        <div id="deckSummary"></div>
+        <div id="deckValidation"></div>
+        <div id="deckContents"></div>
+    </section>
+
+    <hr>
+
     <h2>Card Search</h2>
 
     <div class="search-container">
@@ -137,6 +243,7 @@
 
         <button onclick="searchCards(1)">Search</button>
     </div>
+    <p class="secondary-text">Search is filtered by the current deck nation. Nationless and Cray Elemental cards are also shown when they can be used in any nation deck.</p>
 
     <p id="searchStatus"></p>
 
@@ -154,6 +261,8 @@
         </button>
     </div>
 
+    <hr>
+
     <script>
         // Track the current search and page.
         let currentPage = 1;
@@ -162,6 +271,9 @@
 
         const cardsPerPage = 50;
 
+
+        // Load game/format choices from the registry, then saved decks.
+        loadGameOptions().then(() => refreshDecks());
 
         // Check whether the application and database are running.
         fetch("/api/health")
@@ -175,6 +287,90 @@
                     "Unable to connect to the backend.";
             });
 
+
+        async function loadGameOptions() {
+            const response = await fetch("/api/games");
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "Unable to load supported games.");
+            const gameSelect = document.getElementById("gameSelect");
+            gameSelect.innerHTML = "";
+            data.games.forEach(game => {
+                const option = document.createElement("option");
+                option.value = game.id; option.textContent = game.label;
+                gameSelect.appendChild(option);
+            });
+            function updateFormats() {
+                const game = data.games.find(item => item.id === gameSelect.value);
+                const formatSelect = document.getElementById("formatSelect");
+                formatSelect.innerHTML = "";
+                Object.entries(game?.formats || {}).forEach(([key, label]) => {
+                    const option = document.createElement("option"); option.value = key; option.textContent = label;
+                    formatSelect.appendChild(option);
+                });
+                const nationSelect = document.getElementById("nationSelect");
+                const previousNation = nationSelect.value;
+                nationSelect.innerHTML = '<option value="">Choose nation...</option>';
+                (game?.nations || []).forEach(nation => {
+                    const option = document.createElement("option");
+                    option.value = nation;
+                    option.textContent = nation;
+                    nationSelect.appendChild(option);
+                });
+                if ([...nationSelect.options].some(option => option.value === previousNation)) {
+                    nationSelect.value = previousNation;
+                }
+            }
+            gameSelect.addEventListener("change", updateFormats);
+            updateFormats();
+        }
+
+        async function updateDeckNation() {
+            const deckId = document.getElementById("deckSelect").value;
+            const nationSelect = document.getElementById("nationSelect");
+            const nation = nationSelect.value;
+            if (!deckId || !nation) return;
+
+            const previousNation = nationSelect.dataset.savedNation || "";
+            if (nation.toLowerCase() === previousNation.toLowerCase()) return;
+
+            let clearCards = false;
+            try {
+                const deckResponse = await fetch(`/api/decks/${deckId}`);
+                const deck = await deckResponse.json();
+                if (!deckResponse.ok) throw new Error(deck.error || "Unable to load deck.");
+
+                if (deck.card_count > 0) {
+                    const confirmed = window.confirm(
+                        `Changing this deck from ${previousNation || "its current nation"} to ${nation} will remove all ${deck.card_count} cards from both the Main Deck and Ride Deck. This cannot be undone. Continue?`
+                    );
+                    if (!confirmed) {
+                        nationSelect.value = previousNation;
+                        return;
+                    }
+                    clearCards = true;
+                }
+
+                const response = await fetch(`/api/decks/${deckId}`, {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ nation, clear_cards: clearCards })
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || "Unable to update deck nation.");
+
+                nationSelect.dataset.savedNation = nation;
+                document.getElementById("deckStatus").textContent = clearCards
+                    ? `Nation changed to ${nation}. The previous deck cards were cleared.`
+                    : `Deck nation changed to ${nation}.`;
+                await loadSelectedDeck();
+                if (document.getElementById("searchInput").value.trim()) {
+                    searchCards(1);
+                }
+            } catch (error) {
+                nationSelect.value = previousNation;
+                document.getElementById("deckStatus").textContent = error.message;
+            }
+        }
 
         // Convert Bushiroad's picture field into an image URL.
         function cardImageUrl(picture) {
@@ -235,7 +431,8 @@
             try {
                 const response = await fetch(
                     `/api/cards?q=${encodeURIComponent(currentQuery)}` +
-                    `&page=${currentPage}&per_page=${cardsPerPage}`
+                    `&page=${currentPage}&per_page=${cardsPerPage}` +
+                    `&nation=${encodeURIComponent(document.getElementById("nationSelect").value)}`
                 );
 
                 const data = await response.json();
@@ -259,8 +456,10 @@
                     data.count
                 );
 
+                const selectedSearchNation = document.getElementById("nationSelect").value;
                 searchStatus.textContent =
-                    `Showing ${firstResult}-${lastResult} of ${data.count} matching cards.`;
+                    `Showing ${firstResult}-${lastResult} of ${data.count} matching cards` +
+                    (selectedSearchNation ? ` for ${selectedSearchNation} (including generic cards).` : ".");
 
                 // Display each card.
                 data.cards.forEach(card => {
@@ -294,13 +493,22 @@
                         <div class="card-details">
                             <h3>${escapeHTML(card.card_name)}</h3>
                             <p><strong>Card Number:</strong> ${escapeHTML(card.card_number)}</p>
-                            <p><strong>Nation:</strong> ${escapeHTML(card.nation || "Unknown")}</p>
+                            <p><strong>Nation:</strong> ${escapeHTML(card.nation || (card.is_generic ? "Generic (all nations)" : "Unknown"))}</p>
                             <p><strong>Grade:</strong> ${card.grade ?? "Unknown"}</p>
                             <p><strong>Power:</strong> ${card.power ?? "Unknown"}</p>
                             <p><strong>Shield:</strong> ${card.shield ?? "Unknown"}</p>
                             <p><strong>Rarity:</strong> ${escapeHTML(card.rarity || "Unknown")}</p>
+                            <p><strong>Trigger:</strong> ${escapeHTML(card.trigger_type || "None")}</p>
                             <p><strong>Skill:</strong> ${escapeHTML(card.skill_text || "No skill text available.")}</p>
                             <p><strong>Expansion:</strong> ${escapeHTML(card.expansion_name || "Unknown")}</p>
+                            <div class="card-add-actions">
+                                <button class="add-card-button" onclick="addCardToDeck(${card.id}, 'main')">
+                                    Add to Main Deck
+                                </button>
+                                <button class="add-card-button" onclick="addCardToDeck(${card.id}, 'ride')">
+                                    Add to Ride Deck
+                                </button>
+                            </div>
                         </div>
                     `;
 
@@ -352,6 +560,289 @@
             document.getElementById("searchInput").value = currentQuery;
 
             searchCards(newPage);
+        }
+
+
+        // Create a new saved deck.
+        async function createDeck() {
+            const nameInput = document.getElementById("newDeckName");
+            const deckStatus = document.getElementById("deckStatus");
+            const name = nameInput.value.trim();
+
+            if (!name) {
+                deckStatus.textContent = "Enter a name for your deck.";
+                return;
+            }
+
+            try {
+                const response = await fetch("/api/decks", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        name,
+                        game: document.getElementById("gameSelect").value,
+                        format: document.getElementById("formatSelect").value,
+                        nation: document.getElementById("nationSelect").value
+                    })
+                });
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to create deck.");
+                }
+
+                nameInput.value = "";
+                await refreshDecks(data.deck.id);
+                deckStatus.textContent = `Created deck: ${data.deck.name}`;
+            } catch (error) {
+                deckStatus.textContent = error.message;
+            }
+        }
+
+
+        // Retrieve saved decks and populate the selector.
+        async function refreshDecks(selectDeckId = null) {
+            const select = document.getElementById("deckSelect");
+            const previousSelection = selectDeckId ?? select.value;
+
+            try {
+                const response = await fetch("/api/decks");
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to load decks.");
+                }
+
+                select.innerHTML = '<option value="">Select a deck...</option>';
+
+                data.decks.forEach(deck => {
+                    const option = document.createElement("option");
+                    option.value = deck.id;
+                    option.textContent = `${deck.name} (${deck.main_count}/50 main, ${deck.ride_count} ride)`;
+                    select.appendChild(option);
+                });
+
+                if (previousSelection &&
+                    data.decks.some(deck => String(deck.id) === String(previousSelection))) {
+                    select.value = previousSelection;
+                } else if (data.decks.length > 0 && !select.value) {
+                    select.value = data.decks[0].id;
+                }
+
+                await loadSelectedDeck();
+            } catch (error) {
+                document.getElementById("deckStatus").textContent = error.message;
+            }
+        }
+
+
+        // Display the selected deck and its cards.
+        async function loadSelectedDeck() {
+            const deckId = document.getElementById("deckSelect").value;
+            const contents = document.getElementById("deckContents");
+            const summary = document.getElementById("deckSummary");
+            const validationBox = document.getElementById("deckValidation");
+            const deleteButton = document.getElementById("deleteDeckButton");
+            const deckStatus = document.getElementById("deckStatus");
+            contents.innerHTML = ""; summary.innerHTML = ""; validationBox.innerHTML = "";
+            deleteButton.disabled = !deckId;
+            if (!deckId) { document.getElementById("nationSelect").value = ""; document.getElementById("nationSelect").dataset.savedNation = ""; deckStatus.textContent = "Create a deck or select an existing deck."; return; }
+            try {
+                const response = await fetch(`/api/decks/${deckId}`);
+                const deck = await response.json();
+                if (!response.ok) throw new Error(deck.error || "Unable to load deck.");
+                const gameSelect = document.getElementById("gameSelect");
+                if (gameSelect.value !== deck.game) {
+                    gameSelect.value = deck.game;
+                    gameSelect.dispatchEvent(new Event("change"));
+                }
+                document.getElementById("nationSelect").value = deck.nation || "";
+                document.getElementById("nationSelect").dataset.savedNation = deck.nation || "";
+                
+                summary.innerHTML = `<h3>${escapeHTML(deck.name)}</h3>
+                    <p><strong>Game:</strong> ${escapeHTML(deck.game)} | <strong>Format:</strong> ${escapeHTML(deck.format)} | <strong>Nation:</strong> ${escapeHTML(deck.nation || "Not selected")}</p>
+                    <p><strong>Main Deck:</strong> ${deck.main_count}/50 | <strong>Ride Deck:</strong> ${deck.ride_count}/4 units (+ crest) | <strong>Combined:</strong> ${deck.card_count} cards</p>`;
+                renderDeckSection("Main Deck", deck.main_cards, contents);
+                renderDeckSection("Ride Deck", deck.ride_cards, contents);
+                deckStatus.textContent = `Viewing deck: ${deck.name}`;
+                await validateSelectedDeck();
+                await refreshDeckSelectorCounts(deckId);
+            } catch (error) { deckStatus.textContent = error.message; }
+        }
+
+        function renderDeckSection(title, cards, container) {
+            const section = document.createElement("div");
+            section.className = "deck-subsection";
+            const heading = document.createElement("h3");
+            heading.textContent = `${title} (${cards.reduce((sum, c) => sum + c.quantity, 0)} cards)`;
+            section.appendChild(heading);
+            if (cards.length === 0) {
+                const empty = document.createElement("p"); empty.textContent = "No cards in this section."; section.appendChild(empty);
+            }
+            cards.forEach(card => {
+                const item = document.createElement("div"); item.className = "deck-card";
+                const imageUrl = cardImageUrl(card.picture);
+                const imageMarkup = imageUrl ? `<img src="${escapeHTML(imageUrl)}" alt="${escapeHTML(card.card_name)}" loading="lazy" onerror="this.style.display='none'">` : "";
+                item.innerHTML = `${imageMarkup}<div class="deck-card-details"><strong>${escapeHTML(card.card_name)}</strong>
+                    <p class="secondary-text">${escapeHTML(card.card_number)} | Grade ${card.grade ?? "?"} | ${escapeHTML(card.trigger_type || "No trigger")}</p><p>Quantity: ${card.quantity}</p></div>
+                    <div class="deck-card-actions"><button onclick="changeDeckCardQuantity(${card.id}, '${card.section}', ${card.quantity - 1})" ${card.quantity <= 1 ? "disabled" : ""}>−</button>
+                    <button onclick="changeDeckCardQuantity(${card.id}, '${card.section}', ${card.quantity + 1})">+</button>
+                    <button onclick="removeDeckCard(${card.id}, '${card.section}')">Remove</button></div>`;
+                section.appendChild(item);
+            });
+            container.appendChild(section);
+        }
+
+        async function validateSelectedDeck() {
+            const deckId = document.getElementById("deckSelect").value;
+            const box = document.getElementById("deckValidation");
+            if (!deckId) return;
+            try {
+                const response = await fetch(`/api/decks/${deckId}/validate`);
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || "Validation failed.");
+                const status = result.valid ? "Valid so far" : "Needs changes";
+                const messages = result.errors.length
+                    ? `<ul>${result.errors.map(message => `<li>${escapeHTML(message)}</li>`).join("")}</ul>`
+                    : "<p>No rule violations detected.</p>";
+                const t = result.stats.triggers || {};
+                box.innerHTML = `<div class="validation ${result.valid ? "valid" : "invalid"}"><strong>Vanguard Standard validation: ${status}</strong>
+                    <p>Triggers: ${result.stats.total_triggers ?? 0}/16 (Over ${t.over || 0}, Heal ${t.heal || 0}, Critical ${t.critical || 0}, Draw ${t.draw || 0}, Front ${t.front || 0})</p>${messages}
+                    <p class="secondary-text">Rules: ${escapeHTML(result.rules_source || "Registered game validator")}</p></div>`;
+            } catch (error) { box.textContent = error.message; }
+        }
+
+        // Update the card counts shown in the deck selector.
+        async function refreshDeckSelectorCounts(selectedDeckId) {
+            const response = await fetch("/api/decks");
+            const data = await response.json();
+
+            if (!response.ok) return;
+
+            const select = document.getElementById("deckSelect");
+            select.innerHTML = '<option value="">Select a deck...</option>';
+
+            data.decks.forEach(deck => {
+                const option = document.createElement("option");
+                option.value = deck.id;
+                option.textContent = `${deck.name} (${deck.main_count}/50 main, ${deck.ride_count} ride)`;
+                select.appendChild(option);
+            });
+
+            select.value = selectedDeckId;
+        }
+
+
+        // Add one copy of a search result to the selected deck.
+        async function addCardToDeck(cardId, section) {
+            const deckId = document.getElementById("deckSelect").value;
+            const deckStatus = document.getElementById("deckStatus");
+
+            if (!deckId) {
+                deckStatus.textContent = "Create or select a deck before adding cards.";
+                return;
+            }
+
+            try {
+                const response = await fetch(`/api/decks/${deckId}/cards`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        card_id: cardId,
+                        quantity: 1,
+                        section
+                    })
+                });
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to add card.");
+                }
+
+                deckStatus.textContent = data.message;
+                await loadSelectedDeck();
+            } catch (error) {
+                deckStatus.textContent = error.message;
+            }
+        }
+
+
+        // Set a card's quantity in the selected deck.
+        async function changeDeckCardQuantity(cardId, section, quantity) {
+            const deckId = document.getElementById("deckSelect").value;
+
+            try {
+                const response = await fetch(
+                    `/api/decks/${deckId}/cards/${cardId}/${section}`,
+                    {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ quantity })
+                    }
+                );
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to update quantity.");
+                }
+
+                await loadSelectedDeck();
+            } catch (error) {
+                document.getElementById("deckStatus").textContent = error.message;
+            }
+        }
+
+
+        // Remove a card entirely from the selected deck.
+        async function removeDeckCard(cardId, section) {
+            const deckId = document.getElementById("deckSelect").value;
+
+            try {
+                const response = await fetch(
+                    `/api/decks/${deckId}/cards/${cardId}/${section}`,
+                    { method: "DELETE" }
+                );
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to remove card.");
+                }
+
+                document.getElementById("deckStatus").textContent = data.message;
+                await loadSelectedDeck();
+            } catch (error) {
+                document.getElementById("deckStatus").textContent = error.message;
+            }
+        }
+
+
+        // Delete the currently selected deck.
+        async function deleteSelectedDeck() {
+            const select = document.getElementById("deckSelect");
+            const deckId = select.value;
+
+            if (!deckId) return;
+
+            const deckName = select.options[select.selectedIndex].text;
+            if (!confirm(`Delete ${deckName}? This cannot be undone.`)) {
+                return;
+            }
+
+            try {
+                const response = await fetch(`/api/decks/${deckId}`, {
+                    method: "DELETE"
+                });
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || "Unable to delete deck.");
+                }
+
+                document.getElementById("deckStatus").textContent = data.message;
+                await refreshDecks();
+            } catch (error) {
+                document.getElementById("deckStatus").textContent = error.message;
+            }
         }
 
 
