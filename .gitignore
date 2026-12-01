@@ -17,3 +17,8 @@ instance/*.db-*
 # Editor and test files
 .vscode/
 .pytest_cache/
+
+#OpenAI Key exclusions
+.env
+.env.*
+!.env.example
