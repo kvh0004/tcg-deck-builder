@@ -92,3 +92,10 @@ http://127.0.0.1:5000
 ## Project Purpose
 
 This project was developed for CS 430 as an AI-powered web application. It is intended as an educational deck-building tool for Cardfight!! Vanguard.
+
+## Team Member Contributions
+
+Tanner De Weerdt-
+I primarily contributed to the API integration and generated deck development based on the API suggestions. From the original app.py that laid out the basis for deck creation, database, and Flask application connection, I modified app.py to produce generated decks based on suggestions from the API and python scripting. Python handled the more complicated rules, ensuring the deck was valid for play, and it also combined the suggestion from the API to create the main deck for a user's inputs.
+
+Kenny Hoang-
