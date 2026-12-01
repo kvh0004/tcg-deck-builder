@@ -12,7 +12,7 @@ from openai import OpenAI
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict
 import json
-from games.vanguard import validate_standard
+from games.vanguard import validate_standard, trigger_kind
 
 
 # ============================================================
@@ -861,6 +861,147 @@ def filter_cards_by_strategy(cards, strategy, limit=250):
 
     return selected_cards
 
+
+def generate_ride_deck(eligible_cards):
+    ride_deck = []
+
+    for grade in ["0", "1", "2", "3"]:
+        candidates = [
+            card for card in eligible_cards
+            if str(card.card_kind) == "1"
+            and str(card.grade) == grade
+        ]
+
+        if not candidates:
+            raise ValueError(
+                f"No eligible grade {grade} cards available for the ride deck."
+            )
+
+        ride_deck.append(candidates[0])
+
+    return ride_deck
+
+
+def generate_triggers(eligible_cards):
+    trigger_limits = {
+        "heal": 4,
+        "critical": 8,
+        "draw": 8,
+        "front": 8,
+        "over": 1
+    }
+
+    trigger_targets = {
+        "over": 1,
+        "heal": 4,
+        "critical": 4,
+        "draw": 4,
+        "front": 3
+    }
+
+    triggers = []
+    used_names = {}
+
+    for trigger_type, target in trigger_targets.items():
+        candidates = [
+            card for card in eligible_cards
+            if trigger_kind({
+                "trigger_type": card.trigger_type,
+                "skill_icon": card.skill_icon,
+                "card_kind": card.card_kind
+            }) == trigger_type
+        ]
+
+        for card in candidates:
+            if len(triggers) >= 16:
+                break
+
+            name = (card.card_name or "").strip().casefold()
+            current_count = used_names.get(name, 0)
+
+            if current_count >= 4:
+                continue
+
+            if current_count >= target:
+                continue
+
+            triggers.append(card)
+            used_names[name] = current_count + 1
+
+            if sum(
+                1 for selected in triggers
+                if trigger_kind({
+                    "trigger_type": selected.trigger_type,
+                    "skill_icon": selected.skill_icon,
+                    "card_kind": selected.card_kind
+                }) == trigger_type
+            ) >= target:
+                break
+
+    if len(triggers) != 16:
+        raise ValueError(
+            f"Could only select {len(triggers)} of the required 16 triggers."
+        )
+
+    return triggers
+
+def generate_main_deck(
+    eligible_cards,
+    strategy_cards,
+    trigger_cards,
+    reserved_cards=None,
+    target_size=34
+):
+    main_deck = []
+    reserved_cards = reserved_cards or []
+
+    used_names = {}
+
+    # Count copies already reserved for the ride deck and triggers
+    for card in trigger_cards + reserved_cards:
+        name = (card.card_name or "").strip().casefold()
+        used_names[name] = used_names.get(name, 0) + 1
+
+    excluded_ids = {
+        card.id for card in trigger_cards + reserved_cards
+    }
+
+    candidates = [
+        card for card in strategy_cards
+        if str(card.card_kind) in ("1", "5", "6")
+        and card.id not in excluded_ids
+    ]
+
+    fallback_candidates = [
+        card for card in eligible_cards
+        if str(card.card_kind) in ("1", "5", "6")
+        and card.id not in excluded_ids
+    ]
+
+    for card in candidates + fallback_candidates:
+        if len(main_deck) >= target_size:
+            break
+
+        name = (card.card_name or "").strip().casefold()
+
+        if used_names.get(name, 0) >= 4:
+            continue
+
+        # Avoid selecting the same database record twice
+        if card.id in {selected.id for selected in main_deck}:
+            continue
+
+        main_deck.append(card)
+        used_names[name] = used_names.get(name, 0) + 1
+
+    if len(main_deck) != target_size:
+        raise ValueError(
+            f"Could only select {len(main_deck)} of "
+            f"{target_size} required main-deck cards."
+        )
+
+    return main_deck
+
 def format_cards_for_ai(cards):
     return [
         {
@@ -962,6 +1103,7 @@ def adjust_main_deck_size(cards, target_size=50):
     return cards
 
 
+
 @app.route("/api/decks/<int:deck_id>/generate", methods=["POST"])
 def generate_deck(deck_id):
     data = request.get_json() or {}
@@ -983,65 +1125,47 @@ def generate_deck(deck_id):
 
     eligible_cards = get_eligible_cards(deck.nation)
 
-    from collections import Counter
-
-    print("Trigger types:", Counter(
-        str(card.trigger_type) for card in eligible_cards
-    ))
-
-    print("Skill icons:", Counter(
-        str(card.skill_icon) for card in eligible_cards
-    ))
-
-    print("Card kinds:", Counter(
-        str(card.card_kind) for card in eligible_cards
-    ))
-
     if not eligible_cards:
         return jsonify({"error": "No eligible cards found."}), 400
 
     selected_cards = filter_cards_by_strategy(
-    eligible_cards,
-    strategy
+        eligible_cards,
+        strategy
     )
+
+    if not selected_cards:
+        return jsonify({"error": "No strategy candidates found."}), 400
 
     numbered_cards = number_cards_for_ai(selected_cards)
 
+    # Map AI selection IDs to database card objects
+    selection_id_to_card = {
+        index + 1: card
+        for index, card in enumerate(selected_cards)
+    }
+
     try:
         print("Eligible cards:", len(eligible_cards))
-        print("Selected cards:", len(selected_cards))
-        print("First 20 available IDs:", [card.id for card in eligible_cards[:20]])
+        print("Strategy candidates:", len(selected_cards))
+
+        # Ask AI for strategy recommendations only
         completion = client.chat.completions.parse(
             model="gpt-4o-mini",
             messages=[
                 {
                     "role": "system",
                     "content": (
-                            "You are an expert Cardfight!! Vanguard deck builder. "
-                            "Return selection_id values exactly as provided in the available cards list. "
-                            "Never invent or guess a selection_id. "
-                            "If a card is not in that list, you cannot use it. "
-                            "Build a main deck containing exactly 50 cards TOTAL, "
-                            "where the sum of all card quantities equals 50. "
-                            "Do not return more or fewer than 50 cards. "
-                            "Build a ride deck containing exactly 4 cards TOTAL, "
-                            "where the sum of all ride deck quantities equals 4. "
-                            "Follow the requested nation and strategy. "
-                            "Follow all Vanguard Standard deck construction rules. "
-                            "For a normal ride deck, include exactly one grade 0, "
-                            "one grade 1, one grade 2, and one grade 3 unit. "
-                            "Do not include cards above grade 3 in a normal ride deck. "
-                            "The main deck and ride deck combined must contain exactly "
-                            "16 triggers. Include no more than 4 Heal Triggers, "
-                            "8 Critical Triggers, 8 Draw Triggers, 8 Front Triggers, "
-                            "and 1 Over Trigger. "
-                            "Never include more than 4 copies of any card across both decks. "
-                            "The backend will validate the deck."
-                            "Each main deck card entry must have a quantity between 1 and 4. "
-                            "Calculate the total quantity before returning the deck. "
-                            "Ensure the sum is exactly 50, not 56 or any other number. "
-                            "If the sum is over 50, reduce the number of cards until it is exactly 50."
-                            "Once you are sure the sum is exactly 50, send the results."
+                        "You are an expert Cardfight!! Vanguard deck builder. "
+                        "Recommend up to 34 non-trigger cards for the requested strategy. "
+                        "Return selection_id values exactly as provided. "
+                        "Never invent or guess a selection_id. "
+                        "Only recommend cards from the available cards list. "
+                        "Do not recommend triggers. "
+                        "Do not recommend ride deck cards. "
+                        "Use quantity 1 for every recommendation. "
+                        "Return an empty ride_deck list. "
+                        "Prioritize cards that best support the requested strategy. "
+                        "The backend will construct and validate the final deck."
                     )
                 },
                 {
@@ -1060,89 +1184,122 @@ def generate_deck(deck_id):
 
         if message.refusal:
             return jsonify({
-                "error": "The AI could not generate the deck.",
+                "error": "The AI could not recommend cards.",
                 "details": message.refusal
             }), 400
 
-        generated_deck = message.parsed
+        ai_deck = message.parsed
 
-        if generated_deck is None:
+        if ai_deck is None:
             return jsonify({
-                "error": "The AI did not return a valid deck."
+                "error": "The AI did not return valid recommendations."
             }), 500
-        
-        # Map temporary selection IDs to database card IDs
-        selection_to_card_id = {
-            index + 1: card.id
-            for index, card in enumerate(selected_cards)
-        }
 
-        generated_card_ids = []
+        # Convert AI recommendations into database card objects
+        recommended_cards = []
+        seen_recommendations = set()
 
-        for generated_card in (
-            generated_deck.main_deck + generated_deck.ride_deck
-        ):
-            card_id = selection_to_card_id.get(
-                generated_card.selection_id
+        for recommendation in ai_deck.main_deck:
+            card = selection_id_to_card.get(
+                recommendation.selection_id
             )
 
-            if card_id is None:
+            if card is None:
                 return jsonify({
                     "error": "The AI returned an invalid selection ID.",
-                    "selection_id": generated_card.selection_id
+                    "selection_id": recommendation.selection_id
                 }), 400
 
-            generated_card_ids.append({
-                "card_id": card_id,
-                "quantity": generated_card.quantity
-            })
+            # Only accept non-trigger units and orders
+            if str(card.card_kind) not in ("1", "5", "6"):
+                continue
 
-        # Verify card quantities
-        all_generated_cards = (
-            generated_deck.main_deck + generated_deck.ride_deck
+            if card.id not in seen_recommendations:
+                recommended_cards.append(card)
+                seen_recommendations.add(card.id)
+
+        # Python selects the ride deck and triggers
+        ride_deck = generate_ride_deck(eligible_cards)
+
+        trigger_cards = generate_triggers(eligible_cards)
+
+        # Python fills the remaining 34 main deck slots
+        main_deck = generate_main_deck(
+            eligible_cards,
+            recommended_cards,
+            trigger_cards,
+            reserved_cards=ride_deck
         )
 
-        if any(card.quantity < 1 or card.quantity > 4
-               for card in all_generated_cards):
+        # Combine the main deck and triggers
+        final_main_deck = main_deck + trigger_cards
+
+        # Check final deck sizes
+        if len(final_main_deck) != 50 or len(ride_deck) != 4:
             return jsonify({
-                "error": "The AI returned an invalid card quantity."
+                "error": "The generated deck has incorrect card counts.",
+                "main_deck_count": len(final_main_deck),
+                "ride_deck_count": len(ride_deck)
             }), 400
 
-        print("AI main deck count:", sum(
-            card.quantity for card in generated_deck.main_deck
-        ))
+        # Check four-copy limit across both decks
+        from collections import Counter
 
-        print("AI main deck entries:", len(generated_deck.main_deck))
-
-        # Adjust main deck to exactly 50 cards
-        generated_deck.main_deck = adjust_main_deck_size(
-            generated_deck.main_deck
+        copy_counts = Counter(
+            (card.card_name or "").strip().casefold()
+            for card in final_main_deck + ride_deck
         )
 
-        main_deck_count = sum(
-            card.quantity for card in generated_deck.main_deck
-        )
+        excessive_copies = {
+            name: count
+            for name, count in copy_counts.items()
+            if count > 4
+        }
 
-        if main_deck_count != 50:
+        if excessive_copies:
             return jsonify({
-                "error": "Unable to adjust the main deck to exactly 50 cards.",
-                "actual_count": main_deck_count
+                "error": "The generated deck exceeds the four-copy limit.",
+                "excessive_copies": excessive_copies
             }), 400
 
-        # Verify corrected card selections and quantities
-        for card in generated_deck.main_deck + generated_deck.ride_deck:
-            if card.selection_id not in selection_to_card_id:
-                return jsonify({
-                    "error": "The corrected deck contains an invalid selection ID.",
-                    "selection_id": card.selection_id
-                }), 400
+        # Build the final Pydantic deck and selection mapping
+        selection_to_card_id = {}
 
-            if card.quantity < 1 or card.quantity > 4:
-                return jsonify({
-                    "error": "The corrected deck contains an invalid quantity."
-                }), 400
+        generated_main = []
+        generated_ride = []
 
-        # Validate generated deck using existing Vanguard rules
+        next_selection_id = 1
+
+        for card in final_main_deck:
+            selection_to_card_id[next_selection_id] = card.id
+
+            generated_main.append(
+                GeneratedCard(
+                    selection_id=next_selection_id,
+                    quantity=1
+                )
+            )
+
+            next_selection_id += 1
+
+        for card in ride_deck:
+            selection_to_card_id[next_selection_id] = card.id
+
+            generated_ride.append(
+                GeneratedCard(
+                    selection_id=next_selection_id,
+                    quantity=1
+                )
+            )
+
+            next_selection_id += 1
+
+        generated_deck = GeneratedDeck(
+            main_deck=generated_main,
+            ride_deck=generated_ride
+        )
+
+        # Validate using the existing Vanguard validator
         validation_cards = format_generated_deck_for_validation(
             generated_deck,
             selection_to_card_id
@@ -1158,6 +1315,36 @@ def generate_deck(deck_id):
                 "error": "The generated deck does not pass Vanguard validation.",
                 "validation": validation_result
             }), 400
+
+        # Replace the deck's existing cards with the newly generated deck
+        DeckCard.query.filter_by(deck_id=deck.id).delete(
+            synchronize_session=False
+        )
+
+        # Save main deck cards
+        for card in generated_deck.main_deck:
+            db.session.add(DeckCard(
+                deck_id=deck.id,
+                card_id=selection_to_card_id[card.selection_id],
+                section="main",
+                quantity=card.quantity
+            ))
+
+        # Save ride deck cards
+        for card in generated_deck.ride_deck:
+            db.session.add(DeckCard(
+                deck_id=deck.id,
+                card_id=selection_to_card_id[card.selection_id],
+                section="ride",
+                quantity=card.quantity
+            ))
+
+        # Commit generated deck to database
+        db.session.commit()
+
+        print("Final main deck:", len(final_main_deck))
+        print("Final ride deck:", len(ride_deck))
+        print("Final total copies:", len(final_main_deck) + len(ride_deck))
 
         return jsonify({
             "message": "AI deck generated successfully.",
@@ -1176,14 +1363,17 @@ def generate_deck(deck_id):
                     "quantity": card.quantity
                 }
                 for card in generated_deck.ride_deck
-            ]
+            ],
+            "validation": validation_result
         })
 
     except Exception as e:
+        db.session.rollback()
         return jsonify({
             "error": "Deck generation failed.",
             "details": str(e)
         }), 500
+
 
 
 @app.route("/api/decks/<int:deck_id>", methods=["DELETE"])
