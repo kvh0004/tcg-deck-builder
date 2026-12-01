@@ -1,2 +1,94 @@
-# tcg-deck-builder
-AI-powered trading card game deck builder, initially supporting Cardfight!! Vanguard Standard.
+# TCG Deck Builder
+
+A web-based trading card game deck builder built with Flask and Python. The project currently supports **Cardfight!! Vanguard Standard (D Regulation)**, allowing users to search cards, build decks, validate deck lists, and generate decks using AI.
+
+## Features
+
+- **Card Database:** Search and browse Cardfight!! Vanguard cards.
+- **Deck Builder:** Create and manage decks by nation.
+- **Deck Validation:** Check decks against Vanguard Standard format rules.
+- **AI Deck Generation:** Generate a deck based on a user-provided strategy.
+- **Card Information:** View card details and available card data.
+
+## Installation
+
+### Requirements
+- Python 3.10 or newer
+- Git
+- An OpenAI API key (for AI deck generation)
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/kvh0004/tcg-deck-builder.git
+cd tcg-deck-builder
+```
+
+### 2. Install dependencies
+
+**Option A: Install directly (simplest)**
+
+```bash
+pip install -r requirements.txt
+```
+
+**Option B: Use a virtual environment (recommended)**
+
+Windows:
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 3. Configure the OpenAI API key
+
+Create a `.env` file in the project root:
+
+```env
+OPENAI_API_KEY=your_api_key_here
+```
+
+An API key with available credits is required for AI deck generation.
+
+### 4. Run the application
+
+If you installed dependencies directly:
+
+```bash
+python app.py
+```
+
+If you used a virtual environment:
+
+```powershell
+.\.venv\Scripts\python.exe app.py
+```
+
+Open your browser and visit:
+
+```text
+http://127.0.0.1:5000
+```
+## Usage
+
+1. Search for cards using the card search feature.
+2. Create a deck and select its nation.
+3. Add cards to the Main Deck and Ride Deck.
+4. Validate the deck to check format requirements.
+5. Enter a strategy in the AI Deck Generation section to generate a deck automatically.
+
+**Note:** AI deck generation replaces the existing cards in the selected deck.
+
+## Technologies Used
+
+- Python
+- Flask
+- Flask-SQLAlchemy
+- SQLite
+- HTML, CSS, and JavaScript
+- OpenAI API
+- Bushiroad Cardfight!! Vanguard card data
+
+## Project Purpose
+
+This project was developed for CS 430 as an AI-powered web application. It is intended as an educational deck-building tool for Cardfight!! Vanguard.
