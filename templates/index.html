@@ -225,6 +225,23 @@
         </div>
 
         <p id="deckStatus" role="status">Create a deck to get started.</p>
+        <div class="deck-subsection">
+            <h3>AI Deck Generation</h3>
+            <p>Describe the strategy you want the AI to use when building your deck.</p>
+
+            <textarea
+                id="aiStrategy"
+                rows="3"
+                style="width: 100%; box-sizing: border-box; padding: 10px; font-size: 15px;"
+                placeholder="Example: Dragon Empire aggressive deck focused on powerful attacks and critical triggers"
+            ></textarea>
+
+            <button id="generateDeckButton" onclick="generateAIDeck()">
+                Generate AI Deck
+            </button>
+
+            <p id="aiStatus" role="status"></p>
+        </div>
         <div id="deckSummary"></div>
         <div id="deckValidation"></div>
         <div id="deckContents"></div>
@@ -692,7 +709,59 @@
             });
             container.appendChild(section);
         }
+        // Generate a deck using AI.
+        async function generateAIDeck() {
+            const deckId = document.getElementById("deckSelect").value;
+            const strategy = document.getElementById("aiStrategy").value.trim();
+            const button = document.getElementById("generateDeckButton");
+            const status = document.getElementById("aiStatus");
 
+            if (!deckId) {
+                status.textContent = "Please select a deck first.";
+                return;
+            }
+
+            if (!strategy) {
+                status.textContent = "Please enter a deck strategy.";
+                return;
+            }
+
+            if (!confirm("AI generation will replace all existing cards in this deck. Continue?")) {
+                return;
+            }
+
+            button.disabled = true;
+            status.textContent = "Generating your deck. This may take a moment...";
+
+            try {
+                const response = await fetch(`/api/decks/${deckId}/generate`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({ strategy })
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    const errorMessage = data.details
+                        ? `${data.error}: ${data.details}`
+                        : data.error || "AI deck generation failed.";
+
+                    throw new Error(errorMessage);
+                }
+
+                status.textContent = "AI deck generated successfully!";
+
+                await loadSelectedDeck();
+
+            } catch (error) {
+                status.textContent = error.message;
+            } finally {
+                button.disabled = false;
+            }
+        }
         async function validateSelectedDeck() {
             const deckId = document.getElementById("deckSelect").value;
             const box = document.getElementById("deckValidation");
