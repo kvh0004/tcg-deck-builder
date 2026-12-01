@@ -1368,7 +1368,11 @@ def generate_deck(deck_id):
         })
 
     except Exception as e:
+        import traceback
+        traceback.print_exc()
+
         db.session.rollback()
+
         return jsonify({
             "error": "Deck generation failed.",
             "details": str(e)
